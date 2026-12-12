@@ -46,7 +46,7 @@ const game = {
   tideT: 0, flooded: false, tideWarned: false,
   pathQueue: [], bannerT: 0, toastT: 0, shake: 0, flash: 0,
   attractPath: [], attractI: 0,
-  stats: { charted: 0, depthsCleared: 0 },
+  stats: { cellsCharted: 0, depthsCleared: 0 },
 };
 
 const cellOf = (x, y) => game.maze.at(
@@ -126,7 +126,7 @@ function revealAround(x, y, radius) {
       const k = keyOf(cell);
       if (!game.explored.has(k)) {
         game.explored.add(k);
-        if (game.state === "playing") { game.score += 5; game.stats.charted++; }
+        if (game.state === "playing") { game.score += 5; game.stats.cellsCharted++; }
       }
     }
   }
@@ -195,7 +195,7 @@ function startRun() {
   sound.startPad();
   game.score = 0; game.steps = 0; game.time = 0;
   game.hearts = 3; game.pearlsHeld = 0;
-  game.stats = { charted: 0, depthsCleared: 0 };
+  game.stats = { cellsCharted: 0, depthsCleared: 0 };
   buildDepth(0);
   game.state = "playing";
   $("overlay").classList.remove("show");
@@ -233,7 +233,7 @@ function clearDepth() {
     endCard("CHART COMPLETE",
       `All five depths inked and the beacon lit behind you. The temple keeps
        its secrets a little longer — but your chart will outlive the tide.<br><br>
-       <b>Final score ${game.score}</b> · ${game.pearlsHeld} pearls · ${game.stats.charted} cells charted`,
+       <b>Final score ${game.score}</b> · ${game.pearlsHeld} pearls · ${game.stats.cellsCharted} cells charted`,
       "DIVE AGAIN");
   } else {
     game.state = "depthclear";
@@ -253,7 +253,7 @@ function loseRun(reason) {
   sound.lose();
   endCard("THE TIDE KEEPS YOU",
     `${reason}<br><br>You reached <b>depth ${game.depth + 1}</b> and charted
-     ${game.stats.charted} cells before the water closed over the page.`,
+     ${game.stats.cellsCharted} cells before the water closed over the page.`,
     "TRY THE CHART AGAIN");
 }
 
@@ -581,7 +581,7 @@ function stageShot() {
     return;
   }
   game.score = 0; game.steps = 0; game.time = 0; game.hearts = 3; game.pearlsHeld = 0;
-  game.stats = { charted: 0, depthsCleared: 0 };
+  game.stats = { cellsCharted: 0, depthsCleared: 0 };
   buildDepth(shotMode === "win" ? 4 : 1);
   game.state = "playing";
   $("overlay").classList.remove("show");
@@ -623,12 +623,12 @@ function stageShot() {
     game.keysHeld = KEYS_PER_DEPTH;
     game.keys.forEach((k) => { k.taken = true; });
     game.steps = 486;
-    game.stats = { charted: 812, depthsCleared: 5 };
+    game.stats = { cellsCharted: 812, depthsCleared: 5 };
     game.state = "won";
     endCard("CHART COMPLETE",
       `All five depths inked and the beacon lit behind you. The temple keeps
        its secrets a little longer — but your chart will outlive the tide.<br><br>
-       <b>Final score ${game.score}</b> · ${game.pearlsHeld} pearls · ${game.stats.charted} cells charted`,
+       <b>Final score ${game.score}</b> · ${game.pearlsHeld} pearls · ${game.stats.cellsCharted} cells charted`,
       "DIVE AGAIN");
   }
   setObjective();
