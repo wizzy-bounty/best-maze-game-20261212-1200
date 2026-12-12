@@ -56,7 +56,7 @@ function freshState(gardenIndex, totalScore = 0) {
     stingFlash: 0,
     dimUntil: 0,
     invulnerableUntil: 0,
-    stamina: 1,
+    lanternBreath: 1,
     stars: 0,
     lastRun: null,
     now: performance.now() / 1000,
@@ -312,8 +312,8 @@ function update(dt) {
     }
   }
 
-  const sprinting = keys.has("shift") && state.stamina > 0.02 && (vx || vy);
-  state.stamina = clamp(state.stamina + (sprinting ? -dt * 0.42 : dt * 0.3), 0, 1);
+  const sprinting = keys.has("shift") && state.lanternBreath > 0.02 && (vx || vy);
+  state.lanternBreath = clamp(state.lanternBreath + (sprinting ? -dt * 0.42 : dt * 0.3), 0, 1);
   const speed = sprinting ? 6.1 : 4.15;
   const before = playerCell();
   state.player.moving = Boolean(vx || vy);

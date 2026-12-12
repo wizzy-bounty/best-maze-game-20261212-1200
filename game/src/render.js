@@ -606,8 +606,8 @@ function drawSidePanel(ctx, state) {
   ctx.fillStyle = "rgba(255,255,255,0.09)";
   roundRect(ctx, x + 24, 604, 332, 12, 6);
   ctx.fill();
-  ctx.fillStyle = state.stamina > 0.25 ? "#7fd08a" : "#ff9d8a";
-  roundRect(ctx, x + 24, 604, 332 * clamp(state.stamina, 0, 1), 12, 6);
+  ctx.fillStyle = state.lanternBreath > 0.25 ? "#7fd08a" : "#ff9d8a";
+  roundRect(ctx, x + 24, 604, 332 * clamp(state.lanternBreath, 0, 1), 12, 6);
   ctx.fill();
 
   ctx.fillStyle = "rgba(243,229,195,0.72)";
