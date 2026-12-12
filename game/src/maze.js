@@ -1,180 +1,164 @@
-// Maze growing and route-finding. A garden is a grid of cells; each cell
-// carries a wall bitmask (N=1, E=2, S=4, W=8). The hedge is carved by a
-// randomised depth-first walk, then a few walls are braided open so a clever
-// route can loop instead of always backtracking.
+// TIDEBOUND maze core: seeded generation, tide channels, pathfinding.
+// A maze is a grid of cells; walls live on cell edges. The tile map expands
+// each cell to a 2x2 block so movement and collision stay simple.
 
-import { makeRng } from "./random.js";
+export function makeRng(seed) {
+  let a = (seed >>> 0) || 1;
+  return function rng() {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
-export const WALL = { N: 1, E: 2, S: 4, W: 8 };
 export const DIRS = [
-  { name: "N", dx: 0, dy: -1, wall: WALL.N, opposite: WALL.S },
-  { name: "E", dx: 1, dy: 0, wall: WALL.E, opposite: WALL.W },
-  { name: "S", dx: 0, dy: 1, wall: WALL.S, opposite: WALL.N },
-  { name: "W", dx: -1, dy: 0, wall: WALL.W, opposite: WALL.E },
+  { x: 0, y: -1, name: "up" },
+  { x: 1, y: 0, name: "right" },
+  { x: 0, y: 1, name: "down" },
+  { x: -1, y: 0, name: "left" },
 ];
 
-export const cellIndex = (maze, x, y) => y * maze.cols + x;
-export const insideMaze = (maze, x, y) => x >= 0 && y >= 0 && x < maze.cols && y < maze.rows;
-
-export function openNeighbours(maze, x, y) {
-  const cell = maze.cells[cellIndex(maze, x, y)];
-  const out = [];
-  for (const dir of DIRS) {
-    const nx = x + dir.dx;
-    const ny = y + dir.dy;
-    if (insideMaze(maze, nx, ny) && !(cell & dir.wall)) out.push({ x: nx, y: ny, dir });
+// Recursive-backtracker maze with a few loops carved back in, so eels and
+// the player have alternate routes instead of one perfect-tree corridor.
+export function generateMaze(cols, rows, rng) {
+  const cells = [];
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      cells.push({ x, y, walls: [true, true, true, true], seen: false });
+    }
   }
+  const at = (x, y) => (x < 0 || y < 0 || x >= cols || y >= rows ? null : cells[y * cols + x]);
+  const stack = [at(0, 0)];
+  stack[0].seen = true;
+  while (stack.length) {
+    const cur = stack[stack.length - 1];
+    const options = [];
+    DIRS.forEach((d, i) => {
+      const n = at(cur.x + d.x, cur.y + d.y);
+      if (n && !n.seen) options.push({ n, i });
+    });
+    if (!options.length) { stack.pop(); continue; }
+    const { n, i } = options[Math.floor(rng() * options.length)];
+    cur.walls[i] = false;
+    n.walls[(i + 2) % 4] = false;
+    n.seen = true;
+    stack.push(n);
+  }
+  // Carve loops: knock down ~9% of remaining interior walls.
+  for (const c of cells) {
+    DIRS.forEach((d, i) => {
+      const n = at(c.x + d.x, c.y + d.y);
+      if (n && c.walls[i] && rng() < 0.09) {
+        c.walls[i] = false;
+        n.walls[(i + 2) % 4] = false;
+      }
+    });
+  }
+  return { cols, rows, cells, at };
+}
+
+// Tile map: 1 = wall, 0 = open. Cell (cx,cy) centre is tile (2cx+1, 2cy+1).
+export function tileMap(maze) {
+  const w = maze.cols * 2 + 1;
+  const h = maze.rows * 2 + 1;
+  const tiles = new Uint8Array(w * h).fill(1);
+  for (const c of maze.cells) {
+    const tx = c.x * 2 + 1;
+    const ty = c.y * 2 + 1;
+    tiles[ty * w + tx] = 0;
+    DIRS.forEach((d, i) => {
+      if (!c.walls[i]) tiles[(ty + d.y) * w + (tx + d.x)] = 0;
+    });
+  }
+  return { w, h, tiles };
+}
+
+export function openNeighbours(maze, cell) {
+  const out = [];
+  DIRS.forEach((d, i) => {
+    if (cell.walls[i]) return;
+    const n = maze.at(cell.x + d.x, cell.y + d.y);
+    if (n) out.push(n);
+  });
   return out;
 }
 
-export function generateMaze(cols, rows, seed, braid = 0.08) {
-  const rng = makeRng(seed);
-  const cells = new Uint8Array(cols * rows).fill(15);
-  const visited = new Uint8Array(cols * rows);
-  const maze = { cols, rows, cells, seed };
-  const stack = [{ x: 0, y: rows - 1 }];
-  visited[cellIndex(maze, 0, rows - 1)] = 1;
-
-  while (stack.length) {
-    const here = stack[stack.length - 1];
-    const options = DIRS.filter((dir) => {
-      const nx = here.x + dir.dx;
-      const ny = here.y + dir.dy;
-      return insideMaze(maze, nx, ny) && !visited[cellIndex(maze, nx, ny)];
-    });
-    if (!options.length) {
-      stack.pop();
-      continue;
-    }
-    // Prefer going straight a little: long garden rows read better than jitter.
-    const straight = options.find((dir) => dir === here.dir);
-    const dir = straight && rng.chance(0.42) ? straight : rng.pick(options);
-    const nx = here.x + dir.dx;
-    const ny = here.y + dir.dy;
-    cells[cellIndex(maze, here.x, here.y)] &= ~dir.wall;
-    cells[cellIndex(maze, nx, ny)] &= ~dir.opposite;
-    visited[cellIndex(maze, nx, ny)] = 1;
-    stack.push({ x: nx, y: ny, dir });
-  }
-
-  // Braid: knock through a few extra walls so loops exist to be discovered.
-  const braidCount = Math.floor(cols * rows * braid);
-  for (let i = 0; i < braidCount; i++) {
-    const x = rng.int(1, cols - 2);
-    const y = rng.int(1, rows - 2);
-    const dir = rng.pick(DIRS);
-    const nx = x + dir.dx;
-    const ny = y + dir.dy;
-    if (!insideMaze(maze, nx, ny)) continue;
-    cells[cellIndex(maze, x, y)] &= ~dir.wall;
-    cells[cellIndex(maze, nx, ny)] &= ~dir.opposite;
-  }
-  return maze;
-}
-
-// Breadth-first distances from one cell; -1 means the hedge keeps it secret.
-export function distanceField(maze, from) {
+// BFS distances over cells from a start cell; -1 = unreachable.
+export function distances(maze, start) {
   const dist = new Int32Array(maze.cols * maze.rows).fill(-1);
-  const queue = [from];
-  dist[cellIndex(maze, from.x, from.y)] = 0;
+  const queue = [start];
+  dist[start.y * maze.cols + start.x] = 0;
   for (let head = 0; head < queue.length; head++) {
-    const here = queue[head];
-    const d = dist[cellIndex(maze, here.x, here.y)];
-    for (const next of openNeighbours(maze, here.x, here.y)) {
-      const i = cellIndex(maze, next.x, next.y);
-      if (dist[i] === -1) {
-        dist[i] = d + 1;
-        queue.push(next);
+    const cur = queue[head];
+    for (const n of openNeighbours(maze, cur)) {
+      const k = n.y * maze.cols + n.x;
+      if (dist[k] === -1) {
+        dist[k] = dist[cur.y * maze.cols + cur.x] + 1;
+        queue.push(n);
       }
     }
   }
   return dist;
 }
 
-export function solvePath(maze, from, to) {
-  const prev = new Int32Array(maze.cols * maze.rows).fill(-2);
-  const queue = [from];
-  prev[cellIndex(maze, from.x, from.y)] = -1;
+// Shortest cell path start -> goal (inclusive), or [] when unreachable.
+export function findPath(maze, start, goal) {
+  if (start === goal) return [start];
+  const prev = new Map([[start, null]]);
+  const queue = [start];
   for (let head = 0; head < queue.length; head++) {
-    const here = queue[head];
-    if (here.x === to.x && here.y === to.y) break;
-    for (const next of openNeighbours(maze, here.x, here.y)) {
-      const i = cellIndex(maze, next.x, next.y);
-      if (prev[i] === -2) {
-        prev[i] = cellIndex(maze, here.x, here.y);
-        queue.push(next);
+    const cur = queue[head];
+    for (const n of openNeighbours(maze, cur)) {
+      if (prev.has(n)) continue;
+      prev.set(n, cur);
+      if (n === goal) {
+        const path = [n];
+        let p = cur;
+        while (p) { path.push(p); p = prev.get(p); }
+        return path.reverse();
       }
+      queue.push(n);
     }
   }
-  const target = cellIndex(maze, to.x, to.y);
-  if (prev[target] === -2) return [];
-  const path = [];
-  for (let at = target; at !== -1; at = prev[at]) {
-    path.push({ x: at % maze.cols, y: Math.floor(at / maze.cols) });
-  }
-  return path.reverse();
+  return [];
 }
 
-export function deadEnds(maze) {
-  const ends = [];
-  for (let y = 0; y < maze.rows; y++) {
-    for (let x = 0; x < maze.cols; x++) {
-      if (openNeighbours(maze, x, y).length === 1) ends.push({ x, y });
-    }
+// Pick spread-out far cells for keys / pickups: greedy farthest-point sample
+// over BFS distance from the start, with jitter so seeds feel different.
+export function farCells(maze, start, count, rng, minDist) {
+  const dist = distances(maze, start);
+  const pool = maze.cells
+    .filter((c) => dist[c.y * maze.cols + c.x] >= minDist)
+    .map((c) => ({ c, d: dist[c.y * maze.cols + c.x] + rng() * 6 }))
+    .sort((a, b) => b.d - a.d);
+  const picked = [];
+  for (const { c } of pool) {
+    if (picked.length >= count) break;
+    if (picked.every((p) => Math.abs(p.x - c.x) + Math.abs(p.y - c.y) >= 4)) picked.push(c);
   }
-  return ends;
+  for (const { c } of pool) {
+    if (picked.length >= count) break;
+    if (!picked.includes(c)) picked.push(c);
+  }
+  return picked;
 }
 
-// Lay out one garden: start bottom-left, gate at the farthest cell, seeds in
-// far dead ends so collecting them is a real detour, thorns in other dead
-// ends so a wrong turn visibly costs something.
-export function layoutGarden(garden, seed) {
-  const rng = makeRng(seed ^ 0x5eed);
-  const maze = generateMaze(garden.cols, garden.rows, seed, garden.braid);
-  const start = { x: 0, y: garden.rows - 1 };
-  const fromStart = distanceField(maze, start);
-
-  let gate = { x: garden.cols - 1, y: 0 };
-  let best = -1;
-  for (let y = 0; y < garden.rows; y++) {
-    for (let x = 0; x < garden.cols; x++) {
-      const d = fromStart[cellIndex(maze, x, y)];
-      if (d > best) {
-        best = d;
-        gate = { x, y };
-      }
+// Tide channels: connected low corridors that flood at high tide. Grown as
+// random walks from a few seeds so they read as channels, not confetti.
+export function tideChannels(maze, rng, fraction) {
+  const low = new Set();
+  const target = Math.floor(maze.cols * maze.rows * fraction);
+  let guard = 0;
+  while (low.size < target && guard++ < 400) {
+    let cur = maze.cells[Math.floor(rng() * maze.cells.length)];
+    const walk = 4 + Math.floor(rng() * 9);
+    for (let i = 0; i < walk && low.size < target; i++) {
+      low.add(cur.y * maze.cols + cur.x);
+      const next = openNeighbours(maze, cur);
+      if (!next.length) break;
+      cur = next[Math.floor(rng() * next.length)];
     }
   }
-
-  const ends = rng.shuffle(deadEnds(maze).filter(
-    (cell) => !(cell.x === start.x && cell.y === start.y) && !(cell.x === gate.x && cell.y === gate.y),
-  ));
-  // Seeds belong in dead ends OFF the shortest route: collecting one must
-  // change the route, not merely decorate the walk to the gate.
-  const trueRoute = new Set(solvePath(maze, start, gate).map((c) => cellIndex(maze, c.x, c.y)));
-  const seedScore = (cell) =>
-    fromStart[cellIndex(maze, cell.x, cell.y)] + (trueRoute.has(cellIndex(maze, cell.x, cell.y)) ? 0 : 30);
-  ends.sort((a, b) => seedScore(b) - seedScore(a));
-
-  const seeds = [];
-  for (const cell of ends) {
-    if (seeds.length >= garden.seeds) break;
-    if (seeds.some((s) => Math.abs(s.x - cell.x) + Math.abs(s.y - cell.y) < 6)) continue;
-    seeds.push({ x: cell.x, y: cell.y, taken: false });
-  }
-  while (seeds.length < garden.seeds && ends.length) {
-    const cell = ends.pop();
-    if (cell && !seeds.some((s) => s.x === cell.x && s.y === cell.y)) {
-      seeds.push({ x: cell.x, y: cell.y, taken: false });
-    }
-  }
-
-  const seedKeys = new Set(seeds.map((s) => `${s.x},${s.y}`));
-  const thorns = ends
-    .filter((cell) => !seedKeys.has(`${cell.x},${cell.y}`))
-    .slice(0, garden.thorns)
-    .map((cell) => ({ x: cell.x, y: cell.y, sprung: false }));
-
-  const solution = solvePath(maze, start, gate);
-  return { maze, start, gate, seeds, thorns, solution, solutionSteps: Math.max(1, solution.length - 1) };
+  return low;
 }

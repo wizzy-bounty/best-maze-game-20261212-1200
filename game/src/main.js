@@ -1,499 +1,660 @@
-// Lumen Hedge — game state and rules. You are the night gardener: collect
-// every moon-seed in the hedge to wake the exit gate, then reach it while
-// the clock, your step count and the filling map all keep score.
+// TIDEBOUND — The Drowned Cartographer.
+// Chart a sunken temple maze across five depths: recover tide-keys, dodge
+// hunting eels, mind your air, and escape through the beacon gate while the
+// tide periodically floods the low channels. The chart fills as you swim;
+// the run is timed and every step is counted.
 
-import { GARDENS, TOOL_RULES, scoreForRun, starsForRun } from "./levels.js";
-import { WALL, cellIndex, layoutGarden, openNeighbours, solvePath } from "./maze.js";
-import { clamp, distance, hashSeed, makeRng } from "./random.js";
-import { NightAudio } from "./audio.js";
-import { VIEW, drawGame, formatTime } from "./render.js";
+import { makeRng, generateMaze, tileMap, distances, findPath, farCells, tideChannels, DIRS } from "./maze.js";
+import { SoundBank } from "./audio.js";
+import { drawScene, drawMinimap } from "./render.js";
 
-const canvas = document.getElementById("game");
+const DEPTHS = [
+  { name: "THE SUNKEN NAVE", cols: 13, rows: 13, eels: 2, eelSpeed: 2.5 },
+  { name: "THE DROWNED ARCHIVE", cols: 15, rows: 14, eels: 3, eelSpeed: 2.8 },
+  { name: "THE BELL VAULT", cols: 17, rows: 15, eels: 3, eelSpeed: 3.1 },
+  { name: "THE EEL GARDENS", cols: 19, rows: 16, eels: 4, eelSpeed: 3.4 },
+  { name: "THE HEART OF THE TIDE", cols: 21, rows: 17, eels: 5, eelSpeed: 3.7 },
+];
+const KEYS_PER_DEPTH = 3;
+const TIDE_PERIOD = 26;      // seconds per full tide cycle
+const TIDE_FLOOD_AT = 14;    // gauge full -> channels flood
+const TIDE_EBB_AT = 20;      // water drains away
+
+const $ = (id) => document.getElementById(id);
+const canvas = $("game");
 const ctx = canvas.getContext("2d");
-const stage = document.getElementById("stage");
-const audio = new NightAudio();
+const mini = $("minimap");
+const miniCtx = mini.getContext("2d");
+const sound = new SoundBank();
+
 const params = new URLSearchParams(location.search);
-const baseSeed = params.has("seed") ? hashSeed(params.get("seed")) : (Math.random() * 2 ** 31) >>> 0;
+const seed = (parseInt(params.get("seed") || "", 10) || 20261213) >>> 0;
+const shotMode = params.get("shot") || "";
+$("seedVal").textContent = String(seed);
 
-const keys = new Set();
-let state = null;
-let lastFrame = performance.now();
-let bumpCooldownUntil = 0;
-
-function freshState(gardenIndex, totalScore = 0) {
-  const garden = GARDENS[gardenIndex];
-  const layout = layoutGarden(garden, baseSeed + gardenIndex * 7919);
-  const next = {
-    mode: "playing",
-    garden,
-    gardenIndex,
-    layout,
-    player: {
-      x: layout.start.x + 0.5,
-      y: layout.start.y + 0.5,
-      dirX: 1,
-      dirY: 0,
-      moving: false,
-      walkPhase: 0,
-    },
-    explored: new Set(),
-    chalkMarks: [],
-    chalkLeft: garden.chalk,
-    pulsesLeft: garden.pulses,
-    pulseTarget: null,
-    pulseUntil: 0,
-    time: 0,
-    steps: 0,
-    score: 0,
-    totalScore,
-    seedsTaken: 0,
-    gateOpen: false,
-    moths: [],
-    autoPath: [],
-    message: "",
-    messageUntil: 0,
-    shake: 0,
-    stingFlash: 0,
-    dimUntil: 0,
-    invulnerableUntil: 0,
-    lanternBreath: 1,
-    stars: 0,
-    lastRun: null,
-    now: performance.now() / 1000,
-    rng: makeRng(baseSeed ^ (gardenIndex * 104729)),
-  };
-  const rng = makeRng(baseSeed + gardenIndex * 31 + 7);
-  for (let i = 0; i < garden.moths; i++) {
-    const cell = layout.thorns[i % Math.max(1, layout.thorns.length)] || layout.gate;
-    next.moths.push({
-      x: cell.x + 0.5,
-      y: cell.y + 0.5,
-      target: { x: cell.x, y: cell.y },
-      speed: 1.45 + gardenIndex * 0.12 + rng.range(0, 0.25),
-      phase: rng.range(0, Math.PI * 2),
-      lastCell: null,
-    });
-  }
-  revealAround(next, layout.start.x, layout.start.y);
-  say(next, `${garden.name} — find ${garden.seeds} moon-seeds.`, 4.5);
-  return next;
-}
-
-function say(target, message, seconds = 3.2) {
-  target.message = message;
-  target.messageUntil = target.now + seconds;
-}
-
-function revealAround(target, cx, cy) {
-  const { maze } = target.layout;
-  target.explored.add(cellIndex(maze, cx, cy));
-  for (const next of openNeighbours(maze, cx, cy)) {
-    target.explored.add(cellIndex(maze, next.x, next.y));
-  }
-}
-
-function playerCell(target = state) {
-  return {
-    x: clamp(Math.floor(target.player.x), 0, target.layout.maze.cols - 1),
-    y: clamp(Math.floor(target.player.y), 0, target.layout.maze.rows - 1),
-  };
-}
-
-function tryMoveAxis(dx, dy) {
-  const p = state.player;
-  const { maze } = state.layout;
-  const radius = 0.3;
-  let bumped = false;
-  if (dx !== 0) {
-    let nx = p.x + dx;
-    const cy = clamp(Math.floor(p.y), 0, maze.rows - 1);
-    const cx = clamp(Math.floor(p.x), 0, maze.cols - 1);
-    const walls = maze.cells[cellIndex(maze, cx, cy)];
-    if (dx > 0 && nx + radius > cx + 1 && (walls & WALL.E)) {
-      nx = cx + 1 - radius - 0.001;
-      bumped = true;
-    }
-    if (dx < 0 && nx - radius < cx && (walls & WALL.W)) {
-      nx = cx + radius + 0.001;
-      bumped = true;
-    }
-    p.x = clamp(nx, radius, maze.cols - radius);
-  }
-  if (dy !== 0) {
-    let ny = p.y + dy;
-    const cx = clamp(Math.floor(p.x), 0, maze.cols - 1);
-    const cy = clamp(Math.floor(p.y), 0, maze.rows - 1);
-    const walls = maze.cells[cellIndex(maze, cx, cy)];
-    if (dy > 0 && ny + radius > cy + 1 && (walls & WALL.S)) {
-      ny = cy + 1 - radius - 0.001;
-      bumped = true;
-    }
-    if (dy < 0 && ny - radius < cy && (walls & WALL.N)) {
-      ny = cy + radius + 0.001;
-      bumped = true;
-    }
-    p.y = clamp(ny, radius, maze.rows - radius);
-  }
-  if (bumped && state.now > bumpCooldownUntil) {
-    bumpCooldownUntil = state.now + 0.35;
-    audio.bump();
-    state.shake = Math.max(state.shake, 0.18);
-  }
-  return bumped;
-}
-
-function onEnterCell(cell) {
-  state.steps++;
-  revealAround(state, cell.x, cell.y);
-  audio.step(keys.has("shift"));
-
-  for (const seed of state.layout.seeds) {
-    if (!seed.taken && seed.x === cell.x && seed.y === cell.y) {
-      seed.taken = true;
-      state.seedsTaken++;
-      state.score += TOOL_RULES.seedScore;
-      state.chalkLeft = Math.min(state.garden.chalk + 4, state.chalkLeft + 2);
-      audio.seed(state.seedsTaken);
-      if (state.seedsTaken >= state.layout.seeds.length) {
-        state.gateOpen = true;
-        audio.gateOpen();
-        say(state, "☾ Every moon-seed lit — the EXIT gate is open!", 4.5);
-      } else {
-        say(state, `☾ Moon-seed ${state.seedsTaken} of ${state.layout.seeds.length} — the hedge hums.`, 3.4);
-      }
-    }
-  }
-
-  for (const thorn of state.layout.thorns) {
-    if (!thorn.sprung && thorn.x === cell.x && thorn.y === cell.y) {
-      thorn.sprung = true;
-      state.time += TOOL_RULES.thornPenaltySeconds;
-      state.shake = 0.7;
-      state.stingFlash = 1;
-      audio.sting();
-      say(state, `Thorns! A dead end bites: +${TOOL_RULES.thornPenaltySeconds}s.`, 3);
-    }
-  }
-
-  const gate = state.layout.gate;
-  if (cell.x === gate.x && cell.y === gate.y) {
-    if (state.gateOpen) finishGarden();
-    else say(state, `🔒 Sealed. ${state.layout.seeds.length - state.seedsTaken} moon-seed(s) still sleeping.`, 3.2);
-  }
-}
-
-function finishGarden() {
-  const run = {
-    seconds: state.time,
-    steps: state.steps,
-    score: scoreForRun({
-      seconds: state.time,
-      parSeconds: state.garden.parSeconds,
-      steps: state.steps,
-      solutionSteps: state.layout.solutionSteps + state.layout.seeds.length * 6,
-      seeds: state.layout.seeds.length,
-    }),
-  };
-  state.stars = starsForRun(
-    state.time,
-    state.garden.parSeconds,
-    state.steps,
-    state.layout.solutionSteps + state.layout.seeds.length * 6,
-  );
-  state.lastRun = run;
-  state.totalScore += run.score;
-  state.score = 0;
-  state.autoPath = [];
-  state.mode = state.gardenIndex >= GARDENS.length - 1 ? "won" : "complete";
-  audio.finish(state.stars);
-}
-
-function dropChalk() {
-  if (state.mode !== "playing") return;
-  const cell = playerCell();
-  if (state.chalkMarks.some((m) => m.x === cell.x && m.y === cell.y)) {
-    say(state, "Already chalked here, gardener.", 2);
-    return;
-  }
-  if (state.chalkLeft <= 0) {
-    say(state, "No chalk left — moon-seeds refill your pouch.", 2.6);
-    return;
-  }
-  state.chalkLeft--;
-  state.chalkMarks.push(cell);
-  audio.chalk();
-  say(state, `✕ Chalked. ${state.chalkLeft} marks left.`, 1.8);
-}
-
-function compassPulse() {
-  if (state.mode !== "playing") return;
-  if (state.pulsesLeft <= 0) {
-    say(state, "The compass is spent for this garden.", 2.6);
-    return;
-  }
-  const cell = playerCell();
-  const targets = state.layout.seeds.filter((s) => !s.taken);
-  const pool = targets.length ? targets : [state.layout.gate];
-  pool.sort((a, b) => distance(cell.x, cell.y, a.x, a.y) - distance(cell.x, cell.y, b.x, b.y));
-  state.pulsesLeft--;
-  state.time += TOOL_RULES.pulsePenaltySeconds;
-  state.pulseTarget = pool[0];
-  state.pulseUntil = state.now + 3.6;
-  audio.pulse();
-  say(state, `➤ The compass points true (+${TOOL_RULES.pulsePenaltySeconds}s).`, 3);
-}
-
-function updateMoths(dt) {
-  const cell = playerCell();
-  for (const moth of state.moths) {
-    const tx = moth.target.x + 0.5;
-    const ty = moth.target.y + 0.5;
-    const dist = distance(moth.x, moth.y, tx, ty);
-    if (dist < 0.06) {
-      const here = { x: moth.target.x, y: moth.target.y };
-      const options = openNeighbours(state.layout.maze, here.x, here.y)
-        .filter((n) => !moth.lastCell || n.x !== moth.lastCell.x || n.y !== moth.lastCell.y);
-      const choices = options.length ? options : openNeighbours(state.layout.maze, here.x, here.y);
-      let next = choices[Math.floor(state.rng() * choices.length)] || here;
-      // Near the lantern, a moth stops wandering and starts hunting.
-      if (distance(here.x, here.y, cell.x, cell.y) <= 6 && state.rng.chance(0.72)) {
-        const path = solvePath(state.layout.maze, here, cell);
-        if (path.length > 1) next = path[1];
-      }
-      moth.lastCell = here;
-      moth.target = { x: next.x, y: next.y };
-    } else {
-      const step = Math.min(dist, moth.speed * dt);
-      moth.x += ((tx - moth.x) / dist) * step;
-      moth.y += ((ty - moth.y) / dist) * step;
-    }
-    if (
-      state.now > state.invulnerableUntil
-      && distance(moth.x, moth.y, state.player.x, state.player.y) < 0.46
-    ) {
-      state.time += TOOL_RULES.mothPenaltySeconds;
-      state.invulnerableUntil = state.now + 2.4;
-      state.dimUntil = state.now + 3;
-      state.shake = 0.85;
-      state.stingFlash = 0.8;
-      audio.mothTouch();
-      say(state, `A moth smothers the lantern: +${TOOL_RULES.mothPenaltySeconds}s, light dimmed!`, 3.4);
-      const far = state.layout.thorns[state.rng.int(0, Math.max(0, state.layout.thorns.length - 1))] || state.layout.gate;
-      moth.x = far.x + 0.5;
-      moth.y = far.y + 0.5;
-      moth.target = { x: far.x, y: far.y };
-    }
-  }
-}
-
-function update(dt) {
-  state.now = performance.now() / 1000;
-  state.shake = Math.max(0, state.shake - dt * 2.6);
-  state.stingFlash = Math.max(0, state.stingFlash - dt * 2.2);
-  if (state.mode !== "playing") return;
-  state.time += dt;
-
-  let vx = (keys.has("right") ? 1 : 0) - (keys.has("left") ? 1 : 0);
-  let vy = (keys.has("down") ? 1 : 0) - (keys.has("up") ? 1 : 0);
-  if (vx || vy) state.autoPath = [];
-
-  if (!vx && !vy && state.autoPath.length) {
-    const target = state.autoPath[0];
-    const dx = target.x + 0.5 - state.player.x;
-    const dy = target.y + 0.5 - state.player.y;
-    if (Math.hypot(dx, dy) < 0.09) state.autoPath.shift();
-    else {
-      vx = Math.abs(dx) > 0.04 ? Math.sign(dx) : 0;
-      vy = Math.abs(dy) > 0.04 ? Math.sign(dy) : 0;
-      if (vx && vy) {
-        if (Math.abs(dx) > Math.abs(dy)) vy = 0;
-        else vx = 0;
-      }
-    }
-  }
-
-  const sprinting = keys.has("shift") && state.lanternBreath > 0.02 && (vx || vy);
-  state.lanternBreath = clamp(state.lanternBreath + (sprinting ? -dt * 0.42 : dt * 0.3), 0, 1);
-  const speed = sprinting ? 6.1 : 4.15;
-  const before = playerCell();
-  state.player.moving = Boolean(vx || vy);
-  if (vx || vy) {
-    const norm = Math.hypot(vx, vy);
-    state.player.dirX = vx / norm;
-    state.player.dirY = vy / norm;
-    state.player.walkPhase += dt * (sprinting ? 13 : 9.5);
-    tryMoveAxis((vx / norm) * speed * dt, 0);
-    tryMoveAxis(0, (vy / norm) * speed * dt);
-  }
-  const after = playerCell();
-  if (after.x !== before.x || after.y !== before.y) onEnterCell(after);
-  else revealAround(state, after.x, after.y);
-  updateMoths(dt);
-}
-
-function startNight() {
-  audio.wake();
-  state = freshState(0, 0);
-}
-
-function advance() {
-  audio.wake();
-  if (state.mode === "title") state = freshState(0, 0);
-  else if (state.mode === "complete") state = freshState(state.gardenIndex + 1, state.totalScore);
-  else if (state.mode === "won") state = freshState(0, 0);
-}
-
-const KEYMAP = {
-  ArrowLeft: "left", KeyA: "left",
-  ArrowRight: "right", KeyD: "right",
-  ArrowUp: "up", KeyW: "up",
-  ArrowDown: "down", KeyS: "down",
-  ShiftLeft: "shift", ShiftRight: "shift",
+const game = {
+  state: "menu",           // menu | playing | paused | depthclear | won | lost
+  depth: 0,
+  seed,
+  maze: null, tiles: null, low: new Set(),
+  startCell: null, gateCell: null,
+  player: { x: 1.5, y: 1.5, vx: 0, vy: 0, face: 1, swim: 0, invuln: 0, cellKey: "" },
+  eels: [], keys: [], pearls: [], bubbles: [], particles: [], floaters: [],
+  explored: new Set(),
+  keysHeld: 0, pearlsHeld: 0, hearts: 3, air: 100,
+  score: 0, steps: 0, time: 0, depthTime: 0,
+  tideT: 0, flooded: false, tideWarned: false,
+  pathQueue: [], bannerT: 0, toastT: 0, shake: 0, flash: 0,
+  attractPath: [], attractI: 0,
+  stats: { charted: 0, depthsCleared: 0 },
 };
 
-addEventListener("keydown", (event) => {
-  audio.wake();
-  if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"].includes(event.code)) event.preventDefault();
-  if (KEYMAP[event.code]) keys.add(KEYMAP[event.code]);
-  if (event.repeat) return;
-  if (event.code === "Enter" && ["title", "complete", "won"].includes(state.mode)) advance();
-  else if (event.code === "KeyC") dropChalk();
-  else if (event.code === "Space" || event.code === "KeyX") compassPulse();
-  else if (event.code === "KeyR" && state.mode === "playing") {
-    const total = state.totalScore;
-    const index = state.gardenIndex;
-    state = freshState(index, total);
-    say(state, "The garden regrows. Fresh lantern, fresh clock.", 3);
-  } else if (event.code === "KeyP" || event.code === "Escape") {
-    if (state.mode === "playing") state.mode = "paused";
-    else if (state.mode === "paused") state.mode = "playing";
-  } else if (event.code === "KeyM") {
-    say(state, audio.toggleMute() ? "Sound off. The hedge keeps its counsel." : "Sound on.", 2);
+const cellOf = (x, y) => game.maze.at(
+  Math.max(0, Math.min(game.maze.cols - 1, Math.floor((x - 1) / 2))),
+  Math.max(0, Math.min(game.maze.rows - 1, Math.floor((y - 1) / 2))),
+);
+const centre = (cell) => ({ x: cell.x * 2 + 1.5, y: cell.y * 2 + 1.5 });
+const keyOf = (cell) => cell.y * game.maze.cols + cell.x;
+
+function buildDepth(depthIndex) {
+  const spec = DEPTHS[depthIndex];
+  const rng = makeRng(seed + depthIndex * 7919);
+  game.depth = depthIndex;
+  game.maze = generateMaze(spec.cols, spec.rows, rng);
+  game.tiles = tileMap(game.maze);
+  game.low = tideChannels(game.maze, rng, 0.3);
+  game.startCell = game.maze.at(0, spec.rows - 1);
+  const dist = distances(game.maze, game.startCell);
+  let far = game.startCell;
+  for (const c of game.maze.cells) if (dist[keyOf(c)] > dist[keyOf(far)]) far = c;
+  game.gateCell = far;
+
+  const reserved = new Set([keyOf(game.startCell), keyOf(game.gateCell)]);
+  const take = (cells) => cells.filter((c) => !reserved.has(keyOf(c)))
+    .map((c) => { reserved.add(keyOf(c)); return c; });
+
+  game.keys = take(farCells(game.maze, game.startCell, KEYS_PER_DEPTH + 2, rng, 6))
+    .slice(0, KEYS_PER_DEPTH)
+    .map((cell) => ({ cell, taken: false, bob: rng() * 6.28 }));
+  game.bubbles = take(farCells(game.maze, game.startCell, 7, rng, 4))
+    .slice(0, 5)
+    .map((cell) => ({ cell, taken: false, bob: rng() * 6.28 }));
+  const pearlCells = [];
+  for (const c of game.maze.cells) {
+    if (!reserved.has(keyOf(c)) && dist[keyOf(c)] >= 3 && rng() < 0.09) pearlCells.push(c);
   }
+  game.pearls = pearlCells.slice(0, 16).map((cell) => ({ cell, taken: false, bob: rng() * 6.28 }));
+
+  const eelStarts = take(farCells(game.maze, game.startCell, spec.eels + 2, rng, 8)).slice(0, spec.eels);
+  game.eels = eelStarts.map((cell, i) => ({
+    x: centre(cell).x, y: centre(cell).y, cell, path: [], repath: i * 0.2,
+    phase: rng() * 6.28, speed: spec.eelSpeed * (0.9 + rng() * 0.25), patrol: null,
+  }));
+
+  const s = centre(game.startCell);
+  Object.assign(game.player, { x: s.x, y: s.y, vx: 0, vy: 0, invuln: 0, cellKey: keyOf(game.startCell) });
+  game.explored = new Set();
+  game.keysHeld = 0;
+  game.air = 100;
+  game.depthTime = 0;
+  game.tideT = 0;
+  game.flooded = false;
+  game.tideWarned = false;
+  game.pathQueue = [];
+  game.particles = [];
+  game.floaters = [];
+  revealAround(game.player.x, game.player.y, 2.4);
+  $("depthLine").textContent = `DEPTH ${depthIndex + 1} · ${spec.name}`;
+  setObjective();
+}
+
+function setObjective() {
+  const left = KEYS_PER_DEPTH - game.keysHeld;
+  $("objectiveText").textContent = left > 0
+    ? `Recover ${left} more tide-key${left === 1 ? "" : "s"}, then escape through the beacon gate.`
+    : "The beacon gate is open — swim for the light!";
+}
+
+function revealAround(x, y, radius) {
+  const c = cellOf(x, y);
+  const r = Math.ceil(radius);
+  for (let dy = -r; dy <= r; dy++) {
+    for (let dx = -r; dx <= r; dx++) {
+      if (dx * dx + dy * dy > radius * radius + 1) continue;
+      const cell = game.maze.at(c.x + dx, c.y + dy);
+      if (!cell) continue;
+      const k = keyOf(cell);
+      if (!game.explored.has(k)) {
+        game.explored.add(k);
+        if (game.state === "playing") { game.score += 5; game.stats.charted++; }
+      }
+    }
+  }
+}
+
+function isWall(tx, ty) {
+  if (tx < 0 || ty < 0 || tx >= game.tiles.w || ty >= game.tiles.h) return true;
+  return game.tiles.tiles[ty * game.tiles.w + tx] === 1;
+}
+
+// Circle-vs-tile collision, axis separated so the diver slides along walls.
+function moveBody(body, dx, dy, radius) {
+  const tryAxis = (nx, ny) => {
+    const minTx = Math.floor(nx - radius), maxTx = Math.floor(nx + radius);
+    const minTy = Math.floor(ny - radius), maxTy = Math.floor(ny + radius);
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        if (!isWall(tx, ty)) continue;
+        const cx = Math.max(tx, Math.min(nx, tx + 1));
+        const cy = Math.max(ty, Math.min(ny, ty + 1));
+        if ((nx - cx) ** 2 + (ny - cy) ** 2 < radius * radius) return false;
+      }
+    }
+    body.x = nx; body.y = ny;
+    return true;
+  };
+  const movedX = dx !== 0 && tryAxis(body.x + dx, body.y);
+  const movedY = dy !== 0 && tryAxis(body.x, body.y + dy);
+  return movedX || movedY;
+}
+
+function burst(x, y, colour, n, speed = 2.2, life = 0.7, size = 0.09) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const v = speed * (0.3 + Math.random() * 0.7);
+    game.particles.push({
+      x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 0.6,
+      life: life * (0.5 + Math.random() * 0.8), maxLife: life, colour, size: size * (0.6 + Math.random()),
+    });
+  }
+}
+
+function floater(x, y, text, colour = "#ffc857") {
+  game.floaters.push({ x, y, text, colour, life: 1.4 });
+}
+
+let bannerTimer = null;
+function banner(text, ms = 1900) {
+  const el = $("banner");
+  el.textContent = text;
+  el.classList.add("show");
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => el.classList.remove("show"), ms);
+}
+let toastTimer = null;
+function toast(text, ms = 2200) {
+  const el = $("toast");
+  el.textContent = text;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), ms);
+}
+
+function startRun() {
+  sound.ensure();
+  sound.startPad();
+  game.score = 0; game.steps = 0; game.time = 0;
+  game.hearts = 3; game.pearlsHeld = 0;
+  game.stats = { charted: 0, depthsCleared: 0 };
+  buildDepth(0);
+  game.state = "playing";
+  $("overlay").classList.remove("show");
+  banner("DEPTH 1 — THE SUNKEN NAVE");
+  toast("Find 3 tide-keys. Watch the tide gauge.");
+}
+
+function endCard(title, lines, button) {
+  $("card").innerHTML = `
+    <p id="kicker">TIDEBOUND · THE DROWNED CARTOGRAPHER</p>
+    <h1 style="font-size:58px">${title}</h1>
+    <p id="story">${lines}</p>
+    <button id="startBtn" type="button">${button}</button>
+    <p id="seedLine">chart seed ${seed} · ${fmtTime(game.time)} · ${game.steps} steps · score ${game.score}</p>`;
+  $("overlay").classList.add("show");
+  $("startBtn").addEventListener("click", startRun);
+}
+
+function fmtTime(t) {
+  const m = Math.floor(t / 60);
+  const s = t - m * 60;
+  return `${String(m).padStart(2, "0")}:${s.toFixed(1).padStart(4, "0")}`;
+}
+
+function clearDepth() {
+  const airBonus = Math.round(game.air) * 4;
+  const timeBonus = Math.max(0, 600 - Math.floor(game.depthTime) * 2);
+  game.score += 1000 + airBonus + timeBonus;
+  game.stats.depthsCleared++;
+  sound.unlock();
+  burst(game.player.x, game.player.y, "#ffc857", 60, 3.4, 1.1, 0.12);
+  if (game.depth >= DEPTHS.length - 1) {
+    game.state = "won";
+    sound.win();
+    endCard("CHART COMPLETE",
+      `All five depths inked and the beacon lit behind you. The temple keeps
+       its secrets a little longer — but your chart will outlive the tide.<br><br>
+       <b>Final score ${game.score}</b> · ${game.pearlsHeld} pearls · ${game.stats.charted} cells charted`,
+      "DIVE AGAIN");
+  } else {
+    game.state = "depthclear";
+    banner(`DEPTH ${game.depth + 1} CHARTED  +${1000 + airBonus + timeBonus}`);
+    setTimeout(() => {
+      if (game.state !== "depthclear") return;
+      buildDepth(game.depth + 1);
+      game.state = "playing";
+      banner(`DEPTH ${game.depth + 1} — ${DEPTHS[game.depth].name}`);
+      toast("Deeper water. Faster eels. Same held breath.");
+    }, 2100);
+  }
+}
+
+function loseRun(reason) {
+  game.state = "lost";
+  sound.lose();
+  endCard("THE TIDE KEEPS YOU",
+    `${reason}<br><br>You reached <b>depth ${game.depth + 1}</b> and charted
+     ${game.stats.charted} cells before the water closed over the page.`,
+    "TRY THE CHART AGAIN");
+}
+
+function hurtPlayer(fromX, fromY) {
+  if (game.player.invuln > 0 || game.state !== "playing") return;
+  game.hearts--;
+  game.player.invuln = 1.6;
+  game.shake = 0.45;
+  game.flash = 0.5;
+  sound.hurt();
+  burst(game.player.x, game.player.y, "#ff7a59", 26, 3, 0.7, 0.11);
+  const dx = game.player.x - fromX, dy = game.player.y - fromY;
+  const len = Math.hypot(dx, dy) || 1;
+  moveBody(game.player, (dx / len) * 0.9, (dy / len) * 0.9, 0.32);
+  if (game.hearts <= 0) loseRun("The eels found you in the dark between one breath and the next.");
+  else toast(`Bitten! ${game.hearts} heart${game.hearts === 1 ? "" : "s"} left.`);
+}
+
+// ---------------- input ----------------
+const held = new Set();
+const KEYMAP = {
+  arrowup: "up", w: "up", arrowdown: "down", s: "down",
+  arrowleft: "left", a: "left", arrowright: "right", d: "right",
+};
+addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (KEYMAP[k]) { held.add(KEYMAP[k]); game.pathQueue = []; e.preventDefault(); }
+  if (k === "p" || k === "escape") togglePause();
+  if (k === "r" && (game.state === "playing" || game.state === "paused")) restartDepth();
+  if (k === "m") toggleMute();
+  if ((k === " " || k === "enter") && game.state !== "playing") startRun();
+});
+addEventListener("keyup", (e) => { const k = e.key.toLowerCase(); if (KEYMAP[k]) held.delete(KEYMAP[k]); });
+
+function togglePause() {
+  if (game.state === "playing") { game.state = "paused"; banner("PAUSED — the tide waits", 1200); }
+  else if (game.state === "paused") { game.state = "playing"; banner("SWIM", 700); }
+  $("pauseBtn").textContent = game.state === "paused" ? "Resume" : "Pause";
+}
+function restartDepth() {
+  buildDepth(game.depth);
+  game.state = "playing";
+  $("overlay").classList.remove("show");
+  banner(`DEPTH ${game.depth + 1} — AGAIN`);
+}
+function toggleMute() {
+  sound.ensure();
+  sound.setMuted(!sound.muted);
+  $("muteBtn").textContent = sound.muted ? "Sound off" : "Sound on";
+}
+$("startBtn").addEventListener("click", startRun);
+$("pauseBtn").addEventListener("click", () => { sound.ensure(); togglePause(); });
+$("restartBtn").addEventListener("click", () => { sound.ensure(); if (game.state !== "menu") restartDepth(); });
+$("muteBtn").addEventListener("click", toggleMute);
+
+document.querySelectorAll("#touchpad button").forEach((btn) => {
+  const dir = btn.dataset.dir;
+  const on = (e) => { e.preventDefault(); held.add(dir); game.pathQueue = []; };
+  const off = () => held.delete(dir);
+  btn.addEventListener("pointerdown", on);
+  btn.addEventListener("pointerup", off);
+  btn.addEventListener("pointerleave", off);
+  btn.addEventListener("pointercancel", off);
 });
 
-addEventListener("keyup", (event) => {
-  if (KEYMAP[event.code]) keys.delete(KEYMAP[event.code]);
-});
-
-canvas.addEventListener("pointerdown", (event) => {
-  audio.wake();
-  const rect = canvas.getBoundingClientRect();
-  const x = ((event.clientX - rect.left) / rect.width) * VIEW.width;
-  const y = ((event.clientY - rect.top) / rect.height) * VIEW.height;
-  if (["title", "complete", "won"].includes(state.mode)) {
-    advance();
+let swipeStart = null;
+canvas.addEventListener("pointerdown", (e) => { swipeStart = { x: e.clientX, y: e.clientY }; });
+canvas.addEventListener("pointerup", (e) => {
+  if (!swipeStart || game.state !== "playing") return;
+  const dx = e.clientX - swipeStart.x, dy = e.clientY - swipeStart.y;
+  swipeStart = null;
+  if (Math.hypot(dx, dy) > 42) {
+    const dir = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up");
+    held.add(dir);
+    setTimeout(() => held.delete(dir), 260);
+    game.pathQueue = [];
     return;
   }
-  if (state.mode !== "playing") return;
-  // Tool cards in the side panel are buttons too.
-  if (y >= 510 && y <= 572 && x >= VIEW.panelX + 24 && x <= VIEW.panelX + 184) return dropChalk();
-  if (y >= 510 && y <= 572 && x >= VIEW.panelX + 196 && x <= VIEW.panelX + 356) return compassPulse();
-  if (x >= VIEW.worldWidth) return;
-  // Click a corridor and stroll there along the true hedge path.
-  const cellPx = clamp(Math.floor(Math.min(VIEW.worldWidth / state.layout.maze.cols, VIEW.height / state.layout.maze.rows)), 46, 64);
-  const mazeW = state.layout.maze.cols * cellPx;
-  const mazeH = state.layout.maze.rows * cellPx;
-  let camX = state.player.x * cellPx - VIEW.worldWidth / 2;
-  let camY = state.player.y * cellPx - VIEW.height / 2;
-  camX = mazeW <= VIEW.worldWidth ? (mazeW - VIEW.worldWidth) / 2 : clamp(camX, 0, mazeW - VIEW.worldWidth);
-  camY = mazeH <= VIEW.height ? (mazeH - VIEW.height) / 2 : clamp(camY, 0, mazeH - VIEW.height);
-  const target = {
-    x: clamp(Math.floor((x + camX) / cellPx), 0, state.layout.maze.cols - 1),
-    y: clamp(Math.floor((y + camY) / cellPx), 0, state.layout.maze.rows - 1),
-  };
-  const path = solvePath(state.layout.maze, playerCell(), target);
+  // Click-to-swim: pathfind to the clicked cell.
+  const rect = canvas.getBoundingClientRect();
+  const px = (e.clientX - rect.left) * (canvas.width / rect.width);
+  const py = (e.clientY - rect.top) * (canvas.height / rect.height);
+  const view = game.view;
+  if (!view) return;
+  const tx = view.camX + px / view.tile;
+  const ty = view.camY + (py - view.top) / view.tile;
+  const goal = cellOf(tx, ty);
+  const path = findPath(game.maze, cellOf(game.player.x, game.player.y), goal);
   if (path.length > 1) {
-    state.autoPath = path.slice(1);
-    say(state, "Strolling there — any key takes the lantern back.", 2.2);
+    game.pathQueue = path.slice(1).map(centre);
+    sound.sonar();
+    burst(tx, ty, "#37e0d4", 10, 1.4, 0.5, 0.07);
   }
 });
 
-// Screenshot staging: ?shot=cover|deep|complete|title puts the real game in
-// a mid-run state so the maker's screenshots show a run being timed, counted
-// and mapped, exactly as a player would meet it.
-function stageShot(name) {
-  const plans = {
-    title: { garden: 0, progress: 0.22, seeds: 0, time: 0, steps: 0, mode: "title" },
-    cover: { garden: 1, progress: 0.58, seeds: 2, time: 64, steps: 87, mode: "playing" },
-    deep: { garden: 3, progress: 0.66, seeds: 3, time: 121, steps: 154, mode: "playing" },
-    complete: { garden: 1, progress: 1, seeds: 3, time: 58, steps: 148, mode: "complete" },
-  };
-  const plan = plans[name] || plans.cover;
-  state = freshState(plan.garden, plan.garden * 1450);
-  const path = state.layout.solution;
-  const at = Math.min(path.length - 1, Math.floor(path.length * plan.progress));
-  for (let i = 0; i <= at; i++) revealAround(state, path[i].x, path[i].y);
-  // A few honest wrong turns explored off the true route.
-  for (let i = 4; i < at; i += 7) {
-    for (const next of openNeighbours(state.layout.maze, path[i].x, path[i].y)) {
-      revealAround(state, next.x, next.y);
-    }
+// ---------------- simulation ----------------
+function updateTide(dt) {
+  game.tideT = (game.tideT + dt) % TIDE_PERIOD;
+  const wasFlooded = game.flooded;
+  game.flooded = game.tideT >= TIDE_FLOOD_AT && game.tideT < TIDE_EBB_AT;
+  if (game.tideT > TIDE_FLOOD_AT - 1.6 && game.tideT < TIDE_FLOOD_AT && !game.tideWarned) {
+    game.tideWarned = true;
+    sound.tideWarn();
+    toast("Tide cresting — blue channels are about to flood!");
   }
-  state.player.x = path[at].x + 0.5;
-  state.player.y = path[at].y + 0.5;
-  const ahead = path[Math.min(path.length - 1, at + 1)];
-  state.player.dirX = Math.sign(ahead.x - path[at].x) || 1;
-  state.player.dirY = Math.sign(ahead.y - path[at].y);
-  state.player.moving = plan.mode === "playing";
-  state.chalkMarks = path.filter((_, i) => i > 0 && i < at && i % 6 === 0).map((c) => ({ x: c.x, y: c.y }));
-  state.chalkLeft = Math.max(3, state.garden.chalk - state.chalkMarks.length);
-  state.layout.seeds.forEach((seed, i) => {
-    seed.taken = i < plan.seeds;
-    if (seed.taken) revealAround(state, seed.x, seed.y);
-  });
-  state.seedsTaken = plan.seeds;
-  state.gateOpen = plan.seeds >= state.layout.seeds.length;
-  state.score = plan.mode === "complete" ? 0 : plan.seeds * TOOL_RULES.seedScore;
-  state.time = plan.time;
-  state.steps = plan.steps;
-  state.mode = plan.mode;
-  if (name === "deep") {
-    state.moths.slice(0, 2).forEach((moth, i) => {
-      const cell = path[Math.max(0, at - 3 - i * 4)];
-      moth.x = cell.x + 0.5;
-      moth.y = cell.y + 0.5;
-      moth.target = { x: cell.x, y: cell.y };
-    });
-    const thorn = state.layout.thorns[0];
-    if (thorn) {
-      thorn.sprung = true;
-      revealAround(state, thorn.x, thorn.y);
-    }
-    say(state, "Moths in the rows — keep the lantern moving!", 30);
-  } else if (name === "cover") {
-    const remaining = state.layout.seeds.find((seed) => !seed.taken);
-    state.pulseTarget = remaining || state.layout.gate;
-    state.pulseUntil = state.now + 30;
-    state.pulsesLeft = Math.max(1, state.garden.pulses - 1);
-    state.chalkLeft = 8;
-    say(state, "☾ Two moon-seeds lit — the compass points to the last.", 30);
+  if (game.flooded && !wasFlooded) {
+    sound.tideRush();
+    banner("🌊 HIGH TIDE — CHANNELS FLOODED", 1600);
+    game.shake = Math.max(game.shake, 0.25);
   }
-  if (plan.mode === "complete") {
-    state.stars = 3;
-    state.lastRun = { seconds: plan.time, steps: plan.steps, score: 1680 };
-    state.totalScore += 1680;
-    state.player.x = state.layout.gate.x + 0.5;
-    state.player.y = state.layout.gate.y + 0.5;
-    revealAround(state, state.layout.gate.x, state.layout.gate.y);
+  if (!game.flooded && wasFlooded) {
+    game.tideWarned = false;
+    toast("The tide ebbs. Channels are safe again.");
   }
 }
 
-const shot = params.get("shot");
-if (shot) {
-  stageShot({ start: "title", play: "cover", end: "complete" }[shot] || shot);
-} else {
-  state = freshState(0, 0);
-  state.mode = "title";
+function tideGauge() {
+  const t = game.tideT;
+  if (t < TIDE_FLOOD_AT) return { pct: t / TIDE_FLOOD_AT, label: "TIDE RISING" };
+  if (t < TIDE_EBB_AT) return { pct: 1, label: "HIGH TIDE — FLOODED" };
+  return { pct: 1 - (t - TIDE_EBB_AT) / (TIDE_PERIOD - TIDE_EBB_AT), label: "TIDE EBBING" };
 }
-stage.classList.add("playing");
-window.__lumenHedge = { get state() { return state; }, formatTime };
 
-function frame(nowMs) {
-  const dt = Math.min(0.05, (nowMs - lastFrame) / 1000);
-  lastFrame = nowMs;
-  update(dt);
-  drawGame(ctx, state);
+function updatePlayer(dt) {
+  const p = game.player;
+  p.invuln = Math.max(0, p.invuln - dt);
+  let mx = 0, my = 0;
+  if (held.has("left")) mx -= 1;
+  if (held.has("right")) mx += 1;
+  if (held.has("up")) my -= 1;
+  if (held.has("down")) my += 1;
+  if (mx === 0 && my === 0 && game.pathQueue.length) {
+    const target = game.pathQueue[0];
+    const dx = target.x - p.x, dy = target.y - p.y;
+    if (Math.hypot(dx, dy) < 0.12) game.pathQueue.shift();
+    else { mx = dx; my = dy; }
+  }
+  const cell = cellOf(p.x, p.y);
+  const inFlood = game.flooded && game.low.has(keyOf(cell));
+  const speed = inFlood ? 2.3 : 4.7;
+  if (mx !== 0 || my !== 0) {
+    const len = Math.hypot(mx, my);
+    const beforeX = p.x, beforeY = p.y;
+    const moved = moveBody(p, (mx / len) * speed * dt, (my / len) * speed * dt, 0.32);
+    if (!moved && Math.random() < 0.06) sound.bump();
+    if (mx !== 0) p.face = mx > 0 ? 1 : -1;
+    p.swim += dt * (inFlood ? 7 : 11);
+    if (Math.hypot(p.x - beforeX, p.y - beforeY) > 0.001 && Math.random() < dt * 6) {
+      game.particles.push({
+        x: p.x - mx / len * 0.3, y: p.y - my / len * 0.3,
+        vx: (Math.random() - 0.5) * 0.5, vy: -0.9 - Math.random(),
+        life: 0.8, maxLife: 0.8, colour: "#bfeaff", size: 0.06 + Math.random() * 0.05,
+      });
+      if (Math.random() < 0.3) sound.step();
+    }
+  }
+  const nowCell = cellOf(p.x, p.y);
+  const k = keyOf(nowCell);
+  if (k !== p.cellKey) {
+    p.cellKey = k;
+    game.steps++;
+    revealAround(p.x, p.y, 2.4);
+  }
+  // Air: slow drain, fast in flooded channels.
+  game.air -= dt * (inFlood ? 3.4 : 0.62);
+  if (game.air <= 25 && game.air + dt * 3.4 > 25) toast("Air low — find a bubble vent!");
+  if (game.air <= 0) {
+    game.air = 0;
+    loseRun("Your air gave out in a corridor no chart had named yet.");
+    return;
+  }
+  checkPickups(nowCell);
+}
+
+function checkPickups(cell) {
+  const p = game.player;
+  const near = (item) => !item.taken && item.cell === cell &&
+    Math.hypot(centre(item.cell).x - p.x, centre(item.cell).y - p.y) < 0.62;
+  for (const key of game.keys) {
+    if (!near(key)) continue;
+    key.taken = true;
+    game.keysHeld++;
+    game.score += 250;
+    sound.key();
+    burst(p.x, p.y, "#ffe27a", 30, 2.6, 0.8, 0.1);
+    floater(p.x, p.y - 0.7, `TIDE-KEY ${game.keysHeld}/${KEYS_PER_DEPTH}`);
+    setObjective();
+    if (game.keysHeld >= KEYS_PER_DEPTH) {
+      sound.unlock();
+      banner("🔓 BEACON GATE OPEN — SWIM FOR THE LIGHT");
+    } else toast(`${KEYS_PER_DEPTH - game.keysHeld} tide-key(s) still in the dark.`);
+  }
+  for (const pearl of game.pearls) {
+    if (!near(pearl)) continue;
+    pearl.taken = true;
+    game.pearlsHeld++;
+    game.score += 50;
+    sound.pearl();
+    burst(p.x, p.y, "#ffeef7", 12, 1.8, 0.55, 0.07);
+    floater(p.x, p.y - 0.6, "+50", "#ffeef7");
+  }
+  for (const bubble of game.bubbles) {
+    if (!near(bubble)) continue;
+    bubble.taken = true;
+    game.air = Math.min(100, game.air + 38);
+    sound.bubble();
+    burst(p.x, p.y, "#8be9ff", 34, 2, 0.9, 0.09);
+    floater(p.x, p.y - 0.7, "+AIR", "#8be9ff");
+  }
+  if (cell === game.gateCell && Math.hypot(centre(cell).x - p.x, centre(cell).y - p.y) < 0.7) {
+    if (game.keysHeld >= KEYS_PER_DEPTH) clearDepth();
+    else if (!game.gateToastAt || game.time - game.gateToastAt > 3) {
+      game.gateToastAt = game.time;
+      toast(`The beacon gate is sealed — ${KEYS_PER_DEPTH - game.keysHeld} tide-key(s) missing.`);
+      sound.bump();
+    }
+  }
+}
+
+function updateEels(dt) {
+  const playerCell = cellOf(game.player.x, game.player.y);
+  for (const eel of game.eels) {
+    eel.phase += dt * 6;
+    eel.repath -= dt;
+    eel.cell = cellOf(eel.x, eel.y);
+    if (eel.repath <= 0) {
+      eel.repath = 0.55 + Math.random() * 0.3;
+      const dist = distances(game.maze, eel.cell);
+      const pd = dist[keyOf(playerCell)];
+      let goal = null;
+      if (pd >= 0 && pd <= 9) {
+        goal = playerCell;
+        if (pd <= 4 && Math.random() < 0.4) sound.eelNear();
+      } else {
+        if (!eel.patrol || eel.patrol === eel.cell) {
+          const rng = Math.random;
+          eel.patrol = game.maze.cells[Math.floor(rng() * game.maze.cells.length)];
+        }
+        goal = eel.patrol;
+      }
+      eel.path = findPath(game.maze, eel.cell, goal).slice(1).map(centre);
+    }
+    if (eel.path.length) {
+      const target = eel.path[0];
+      const dx = target.x - eel.x, dy = target.y - eel.y;
+      const d = Math.hypot(dx, dy);
+      if (d < 0.1) eel.path.shift();
+      else {
+        const step = Math.min(d, eel.speed * dt);
+        eel.x += (dx / d) * step;
+        eel.y += (dy / d) * step;
+        eel.heading = Math.atan2(dy, dx);
+      }
+    }
+    if (Math.hypot(eel.x - game.player.x, eel.y - game.player.y) < 0.58) {
+      hurtPlayer(eel.x, eel.y);
+    }
+  }
+}
+
+function updateFx(dt) {
+  for (const p of game.particles) {
+    p.life -= dt;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= 0.92; p.vy = p.vy * 0.92 - 0.4 * dt;
+  }
+  game.particles = game.particles.filter((p) => p.life > 0);
+  for (const f of game.floaters) { f.life -= dt; f.y -= dt * 0.8; }
+  game.floaters = game.floaters.filter((f) => f.life > 0);
+  game.shake = Math.max(0, game.shake - dt);
+  game.flash = Math.max(0, game.flash - dt * 1.6);
+}
+
+// Attract mode behind the menu: the diver swims a charted route on its own.
+function updateAttract(dt) {
+  if (!game.attractPath.length) {
+    const route = findPath(game.maze, game.startCell, game.gateCell);
+    game.attractPath = route.map(centre);
+    game.attractI = 0;
+  }
+  const target = game.attractPath[game.attractI];
+  if (!target) { game.attractPath = []; const s = centre(game.startCell); game.player.x = s.x; game.player.y = s.y; return; }
+  const p = game.player;
+  const dx = target.x - p.x, dy = target.y - p.y;
+  const d = Math.hypot(dx, dy);
+  if (d < 0.12) { game.attractI++; return; }
+  p.x += (dx / d) * 3.4 * dt;
+  p.y += (dy / d) * 3.4 * dt;
+  p.face = dx >= 0 ? 1 : -1;
+  p.swim += dt * 10;
+  revealAround(p.x, p.y, 2.4);
+  game.tideT = (game.tideT + dt) % TIDE_PERIOD;
+  game.flooded = game.tideT >= TIDE_FLOOD_AT && game.tideT < TIDE_EBB_AT;
+}
+
+function updateHud() {
+  $("clock").textContent = fmtTime(game.time);
+  $("steps").textContent = String(game.steps);
+  $("score").textContent = String(game.score);
+  const air = Math.max(0, Math.round(game.air));
+  $("airVal").textContent = `${air}%`;
+  const airBar = $("airBar");
+  airBar.style.width = `${air}%`;
+  airBar.classList.toggle("low", air <= 25);
+  const gauge = tideGauge();
+  $("tideBar").style.width = `${Math.round(gauge.pct * 100)}%`;
+  $("tideVal").textContent = `${Math.round(gauge.pct * 100)}%`;
+  $("tideLabel").textContent = gauge.label;
+  document.querySelector(".meter.tide").classList.toggle("flooded", game.flooded);
+  $("hearts").innerHTML = "♥".repeat(game.hearts) +
+    `<span class="lost">${"♥".repeat(Math.max(0, 3 - game.hearts))}</span>`;
+  $("keys").textContent = `🗝 ${game.keysHeld}/${KEYS_PER_DEPTH}`;
+  $("pearls").textContent = `● ${game.pearlsHeld}`;
+  const total = game.maze.cols * game.maze.rows;
+  $("chartPct").textContent = `${Math.round((game.explored.size / total) * 100)}% charted`;
+}
+
+// ---------------- staged screenshot states (real renders, seeded) ----------------
+function stageShot() {
+  if (!shotMode) return;
+  if (shotMode === "menu") {
+    buildDepth(0);
+    game.state = "menu";
+    for (let i = 0; i < 260; i++) updateAttract(1 / 30);
+    return;
+  }
+  game.score = 0; game.steps = 0; game.time = 0; game.hearts = 3; game.pearlsHeld = 0;
+  game.stats = { charted: 0, depthsCleared: 0 };
+  buildDepth(shotMode === "win" ? 4 : 1);
+  game.state = "playing";
+  $("overlay").classList.remove("show");
+  // Swim a real route toward the first key so the chart fills honestly.
+  const route = findPath(game.maze, game.startCell, game.keys[0].cell);
+  const stopAt = shotMode === "win" ? route.length - 1 : Math.floor(route.length * 0.72);
+  for (let i = 0; i <= stopAt && i < route.length; i++) {
+    const c = centre(route[i]);
+    game.player.x = c.x; game.player.y = c.y;
+    game.steps += 2;
+    revealAround(c.x, c.y, 2.4);
+  }
+  game.player.face = 1;
+  game.time = shotMode === "win" ? 612.4 : 83.4;
+  game.depthTime = 83.4;
+  game.score = shotMode === "win" ? 8450 : 1875;
+  game.pearlsHeld = shotMode === "win" ? 21 : 6;
+  game.air = shotMode === "tide" ? 58 : 76;
+  if (shotMode === "play") {
+    game.keysHeld = 1;
+    game.keys[0].taken = true;
+    game.tideT = 9.5;
+    banner("DEPTH 2 — THE DROWNED ARCHIVE", 60000);
+    toast("Tide-key recovered — 2 still in the dark.", 60000);
+  }
+  if (shotMode === "tide") {
+    game.keysHeld = 2;
+    game.keys[0].taken = true; game.keys[1].taken = true;
+    game.tideT = 16.5;
+    game.flooded = true;
+    // Park an eel two cells away so the danger reads in frame.
+    const pc = cellOf(game.player.x, game.player.y);
+    const nearCell = game.maze.at(Math.min(game.maze.cols - 1, pc.x + 3), pc.y) || pc;
+    if (game.eels[0]) { const c = centre(nearCell); game.eels[0].x = c.x; game.eels[0].y = c.y; }
+    banner("🌊 HIGH TIDE — CHANNELS FLOODED", 60000);
+    toast("Flooded channels drain air fast — get to high stone!", 60000);
+  }
+  if (shotMode === "win") {
+    game.keysHeld = KEYS_PER_DEPTH;
+    game.keys.forEach((k) => { k.taken = true; });
+    game.steps = 486;
+    game.stats = { charted: 812, depthsCleared: 5 };
+    game.state = "won";
+    endCard("CHART COMPLETE",
+      `All five depths inked and the beacon lit behind you. The temple keeps
+       its secrets a little longer — but your chart will outlive the tide.<br><br>
+       <b>Final score ${game.score}</b> · ${game.pearlsHeld} pearls · ${game.stats.charted} cells charted`,
+      "DIVE AGAIN");
+  }
+  setObjective();
+  updateHud();
+}
+
+// ---------------- main loop ----------------
+buildDepth(0);
+stageShot();
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (game.state === "playing") {
+    game.time += dt;
+    game.depthTime += dt;
+    updateTide(dt);
+    updatePlayer(dt);
+    if (game.state === "playing") updateEels(dt);
+  } else if (game.state === "menu" && !shotMode) {
+    updateAttract(dt);
+  }
+  updateFx(dt);
+  game.view = drawScene(ctx, canvas, game, now / 1000, fmtTime);
+  drawMinimap(miniCtx, mini, game, now / 1000);
+  updateHud();
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);

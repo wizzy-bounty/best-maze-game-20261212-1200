@@ -1,16 +1,112 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lumen Hedge — the Night Gardener's Maze</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>TIDEBOUND — The Drowned Cartographer</title>
+<meta name="description" content="Chart a sunken temple maze before the tide takes it back. A timed, counted maze run with a map that fills as you swim.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E🌊%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<main id="stage">
-  <canvas id="game" width="1280" height="720" aria-label="Lumen Hedge maze game"></canvas>
-  <p id="fallback">Lumen Hedge needs JavaScript and a keyboard or mouse. Find every moon-seed, then reach the glowing gate before the par time runs away from you.</p>
-</main>
+<div id="shell">
+  <main id="stage">
+    <canvas id="game" width="880" height="800" aria-label="Tidebound maze game canvas"></canvas>
+
+    <section id="overlay" class="show">
+      <div id="card">
+        <p id="kicker">A MAZE THAT DROWNS ON A TIMER</p>
+        <h1>TIDE<span>BOUND</span></h1>
+        <p id="subtitle">The Drowned Cartographer</p>
+        <p id="story">You are the last chart-maker of a temple the sea reclaimed.
+          Swim its flooded halls, recover the <b>tide-keys</b>, and reach the
+          <b>beacon gate</b> before your air — or the rising tide — runs out.
+          Every corridor you chart is inked onto your map for good.</p>
+        <ul id="howto">
+          <li><b>Move</b> WASD / arrows / swipe &nbsp;·&nbsp; <b>Click</b> a corridor to swim there</li>
+          <li><b>Tide-keys</b> unlock the beacon gate &nbsp;·&nbsp; <b>Pearls</b> are pure score</li>
+          <li><b>Blue channels flood</b> when the tide gauge fills — slow, air-hungry water</li>
+          <li><b>Eels</b> hunt by scent &nbsp;·&nbsp; <b>Bubbles</b> refill your air</li>
+          <li><b>P</b> pause &nbsp;·&nbsp; <b>R</b> restart depth &nbsp;·&nbsp; <b>M</b> mute</li>
+        </ul>
+        <button id="startBtn" type="button">DIVE — DEPTH 1</button>
+        <p id="seedLine">chart seed <span id="seedVal">—</span> · five depths · one held breath</p>
+      </div>
+    </section>
+
+    <section id="banner" aria-live="polite"></section>
+    <div id="toast" aria-live="polite"></div>
+
+    <nav id="touchpad" aria-label="Touch controls">
+      <button data-dir="up" type="button" aria-label="Swim up">▲</button>
+      <div>
+        <button data-dir="left" type="button" aria-label="Swim left">◀</button>
+        <button data-dir="down" type="button" aria-label="Swim down">▼</button>
+        <button data-dir="right" type="button" aria-label="Swim right">▶</button>
+      </div>
+    </nav>
+  </main>
+
+  <aside id="panel">
+    <header>
+      <h2>TIDE<span>BOUND</span></h2>
+      <p id="depthLine">DEPTH 1 · THE SUNKEN NAVE</p>
+    </header>
+
+    <div id="clockBox">
+      <div>
+        <label>RUN TIME</label>
+        <strong id="clock">00:00.0</strong>
+      </div>
+      <div>
+        <label>STEPS</label>
+        <strong id="steps">0</strong>
+      </div>
+      <div>
+        <label>SCORE</label>
+        <strong id="score">0</strong>
+      </div>
+    </div>
+
+    <div id="meters">
+      <div class="meter">
+        <label><span>AIR</span><span id="airVal">100%</span></label>
+        <div class="bar"><i id="airBar"></i></div>
+      </div>
+      <div class="meter tide">
+        <label><span id="tideLabel">TIDE RISING</span><span id="tideVal">0%</span></label>
+        <div class="bar"><i id="tideBar"></i></div>
+      </div>
+      <div id="vitals">
+        <span id="hearts" title="Hull hearts">♥♥♥</span>
+        <span id="keys" title="Tide-keys">🗝 0/3</span>
+        <span id="pearls" title="Pearls">● 0</span>
+      </div>
+    </div>
+
+    <figure id="mapBox">
+      <figcaption>CHART — fills as you swim <span id="chartPct">0%</span></figcaption>
+      <canvas id="minimap" width="320" height="320"></canvas>
+      <div id="legend">
+        <span><i class="dot you"></i>you</span>
+        <span><i class="dot gate"></i>beacon gate</span>
+        <span><i class="dot key"></i>tide-key</span>
+        <span><i class="dot eel"></i>eel</span>
+      </div>
+    </figure>
+
+    <div id="objective">
+      <label>OBJECTIVE</label>
+      <p id="objectiveText">Recover 3 tide-keys, then escape through the beacon gate.</p>
+    </div>
+
+    <footer>
+      <button id="pauseBtn" type="button">Pause</button>
+      <button id="restartBtn" type="button">Restart</button>
+      <button id="muteBtn" type="button">Sound on</button>
+    </footer>
+  </aside>
+</div>
 <script type="module" src="src/main.js"></script>
 </body>
 </html>
